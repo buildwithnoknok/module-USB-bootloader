@@ -13,6 +13,28 @@ here. This versioning is **independent of the module application firmware** (e.g
 
 The format is loosely based on [Keep a Changelog](https://keepachangelog.com/).
 
+## [2.1.0] — 2026-12-15 — stage-1, three strikes (DEV-102, ADR-017)
+
+Release files: `firmware/bin/noknok_usb_stage1.bin` (5892 B, crc32 `473f5642`), stage-1 index
+`firmware/index_v203.json` (layout 4). Stage-0 unchanged (`noknok_usb_stage0.bin`, 712 B, crc32 `539c3cf9`).
+Built with the bench toolchain (gcc 14.2.0, ch32fun 95030fd), which rebuilds 2.0.0 byte-identical.
+
+### Added
+- **DEV-102 — three strikes for watchdog-aware apps.** An app whose header (app base `+0x200`, `NKA1`)
+  sets flags bit 0 gets the independent watchdog (about 4 s) armed by stage-1 before the jump, and every
+  such boot is counted in the no-init RAM cell `0x200027FC`. Only watchdog resets continue the count. After
+  three boots without the app's healthy mark the module stays in stage-1 (PID `0x4E42`, `0xB2` branch `3`,
+  status error 7) and waits for the brain's rescue instead of boot-looping. Apps without the flag (every app
+  before LEDs 1.9.0 / LEDs 16x 2.3.0) boot exactly as on 2.0.0: no watchdog, nothing counted.
+- Flash mode kicks the watchdog, so a parked module stays reachable.
+
+### Bench (15 Dec 2026, rig3: Pico 2 W brain + PicoHub MOD-0011, LEDs 16x cdabd9f3…, in-field USB paths only)
+- (d) Brain stage-1 visit (DEV-298) 2.0.0 -> 2.1.0: events `stage1` / `stage1_ok` (0xB1 `(1,2,1,0,4)`), app 2.3.0 pushed and verified, 30/30 alive.
+- (a) Unflagged app 2.2.2 on stage-1 2.1.0: 60/60 alive over 60 s (no watchdog).
+- (b) Flagged hang app: parked after three strikes (`0xB2` `[3, …]`, reset flag IWDGRSTF, status `[3, 7]`); the brain's next boot rescued it with app 2.3.0, verified, 30/30 alive.
+- (c) See the DEV-102 HANDOFF (J2 power cuts during the counted boots).
+- The module got layout 4 once over SWD (DEV-380: the repo full images still carry 1.1.0).
+
 ## [2.0.0] — 2026-11-26 — release candidate (branch `dev-237-v203-stage0-stage1`, released when merged to `main`)
 
 Release files: `firmware/bin/noknok_usb_stage0.bin` (712 B, crc32 `539c3cf9`),

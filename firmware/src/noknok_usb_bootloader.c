@@ -1,6 +1,24 @@
-/*
- * noknok USB Module Bootloader - STAGE-1 v2.0.0 - CH32V203, flash layout 4
+/* SPDX-License-Identifier: MIT
+ * Copyright (c) noknok
+ *
+ * noknok USB Module Bootloader - STAGE-1 v2.1.0 - CH32V203, flash layout 4
  * =========================================================================
+ * 2.1.0 (DEV-102, Dec 2026; ADR-017): THREE STRIKES for watchdog-aware apps.
+ * An app that passes VERIFY (CRC ok) but crashes or hangs early never answers
+ * 0xB0, so before 2.1.0 only SWD could rescue it. Now:
+ *   - an app that declares itself WATCHDOG-AWARE (header "NKA1"/"V203"/layout 4
+ *     at app base + 0x200, flags bit 0) gets the IWDG armed (~4 s) before the
+ *     jump, and every jump is counted in the no-init cell 0x200027FC;
+ *   - the app kicks the IWDG and clears the cell after 5 s of normal running;
+ *   - only a reset CAUSED BY THE WATCHDOG continues the count (RSTSCKR, now
+ *     cleared on every boot so each boot sees only its own cause);
+ *   - three watchdog resets without the app getting healthy -> stage-1 stays in
+ *     flash mode (PID 0x4E42, status [ERROR, 7], 0xB2 branch 3) and the brain's
+ *     usb_fw_pass rescue reflashes the app.
+ * An app WITHOUT that header (every app before Dec 2026) boots exactly as on
+ * 2.0.0: no watchdog (the V203 IWDG cannot be stopped once started, so it must
+ * never be armed for an app that does not kick it), nothing counted.
+ *
  * DEV-237 (Nov 2026): the bootloader is split like the I2C one. A frozen 1 KB
  * stage-0 (firmware/stage0/) sits at 0x0000; THIS file is stage-1, relinked to
  * 0x0400, and can now replace itself over USB:
@@ -94,7 +112,7 @@
 #define BL_VERSION_MAJOR  2     /* 2.0.0: stage-1 of layout 4 (DEV-237). 1.1.0: DEV-12 retention fix */
 #endif
 #ifndef BL_VERSION_MINOR
-#define BL_VERSION_MINOR  0
+#define BL_VERSION_MINOR  1     /* 2.1.0: three strikes for watchdog-aware apps (DEV-102) */
 #endif
 #ifndef BL_VERSION_PATCH
 #define BL_VERSION_PATCH  0
@@ -147,10 +165,11 @@ struct app_meta { uint32_t magic; uint32_t app_len; uint32_t app_crc32; };
  * Layout: bits [31:24] and [1:0] are the REAL RCC->RSTSCKR reset-cause bits
  * (RMVF/PINRSTF/PORRSTF/SFTRSTF/IWDGRSTF/WWDGRSTF/LPWRRSTF live in [31:24];
  * LSION/LSIRDY live in [1:0]) captured verbatim, unmodified, as the very first
- * thing main() does (we deliberately do NOT clear RMVF, so we never disturb
- * the register - see the main() comment). Bits [9:8] are ours - unused by the
+ * thing main() does (up to 2.0.0 RMVF was never cleared; 2.1.0 clears it right
+ * after this copy - see the main() comment). Bits [9:8] are ours - unused by the
  * real register - and hold which branch fired last (0 = none captured yet/
- * unreadable, 1 = branch A magic, 2 = branch B invalid app). This packing
+ * unreadable, 1 = branch A magic, 2 = branch B invalid app, 3 = parked after
+ * three watchdog strikes, 2.1.0). This packing
  * means DIAG_CELL is "RSTSCKR with the branch stamped into spare bits", so
  * nothing is lost and nothing real is overwritten. */
 #define DIAG_CELL            (*(volatile uint32_t *)0x200027F4u)
@@ -158,7 +177,31 @@ struct app_meta { uint32_t magic; uint32_t app_len; uint32_t app_crc32; };
 #define DIAG_BRANCH_MASK     (0x3u << DIAG_BRANCH_SHIFT)
 #define DIAG_BRANCH_MAGIC    (1u << DIAG_BRANCH_SHIFT)
 #define DIAG_BRANCH_INVALID  (2u << DIAG_BRANCH_SHIFT)
+#define DIAG_BRANCH_PARKED   (3u << DIAG_BRANCH_SHIFT)   /* 2.1.0: three strikes */
 #define CMD_GET_DIAGNOSTIC   0xB2u
+
+/* ---- three strikes (2.1.0, DEV-102) ----
+ * App header: 20 B at app base + 0x200, placed by the app's linker script (the
+ * V203 vector table ends at +0xFC). Same magic and field order as the I2C app
+ * header ("NKA1", target, layout, version) plus a flags word. OPTIONAL: an app
+ * without it is an old app and boots as before. */
+#define APP_HDR_ADDR     (APP_FLASH_BASE + 0x200u)
+#define APP_HDR_MAGIC    0x31414B4Eu            /* "NKA1" */
+#define APP_FLAG_WDT     0x00000001u            /* app kicks the IWDG + clears the attempt cell */
+typedef struct { uint32_t magic, target, layout, version, flags; } app_hdr_t;
+
+/* Attempt cell: the last free word of the reserved 16 B (F0 handoff, F4 DIAG,
+ * F8 stage-0 install attempts, FC this). Tag + count, like the I2C stage-1. */
+#define APP_ATTEMPT_CELL (*(volatile uint32_t *)0x200027FCu)
+#define APP_ATTEMPT_TAG  0xA5000000u
+#define APP_ATTEMPT_MASK 0xFF000000u
+#define APP_MAX_ATTEMPTS 3u
+
+/* IWDG for watchdog-aware apps: LSI ~40 kHz / 64 = 625 Hz, reload 2500 = ~4 s
+ * (LSI is 30..60 kHz: 2.7 .. 5.3 s). The LED apps reach their first kick in
+ * < 0.5 s; PSCR/RLDR stay writable, so an app may re-configure it. */
+#define IWDG_PSCR_DIV64  4u
+#define IWDG_RELOAD      2500u
 
 /* ---- status LED on PB8 (active-high) ---- */
 #define STATUS_LED_PIN  8
@@ -175,8 +218,9 @@ struct app_meta { uint32_t magic; uint32_t app_len; uint32_t app_crc32; };
 /* ---- state ---- */
 enum { BL_IDLE = 0, BL_BUSY = 1, BL_READY = 2, BL_ERROR = 3 };
 /* 4/6/8 as in the I2C stage-1: 4 length invalid, 6 region / flash / BOOT with
- * no valid app, 8 not a V203 layout-4 stage-1 image. */
-enum { ERR_NONE = 0, ERR_LEN = 4, ERR_CRC = 5, ERR_REGION = 6, ERR_NOT_STAGE1 = 8 };
+ * no valid app, 7 parked after three watchdog strikes (2.1.0), 8 not a V203
+ * layout-4 stage-1 image. */
+enum { ERR_NONE = 0, ERR_LEN = 4, ERR_CRC = 5, ERR_REGION = 6, ERR_APP_UNHEALTHY = 7, ERR_NOT_STAGE1 = 8 };
 static uint8_t bl_state = BL_IDLE;
 static uint8_t bl_error = ERR_NONE;
 
@@ -453,6 +497,7 @@ static void do_verify(uint32_t expected_crc) {
     flash_program_page(META_FLASH_ADDR, (const uint32_t *)meta_page);
     if (!flash_ok) { bl_state = BL_ERROR; bl_error = ERR_REGION; return; }
 
+    APP_ATTEMPT_CELL = 0;       /* a freshly installed app gets a clean slate (2.1.0) */
     bl_state = BL_READY; bl_error = ERR_NONE;
 }
 
@@ -463,7 +508,37 @@ static int app_is_valid(void) {
     return crc32_calc((const uint8_t *)APP_FLASH_BASE, m->app_len) == m->app_crc32;
 }
 
+/* 2.1.0: does the (valid) app declare itself watchdog-aware? Only then may the
+ * IWDG be armed: on the V203 it cannot be stopped again before a reset, and an
+ * app that never kicks it would be reset every ~4 s forever. */
+static int app_wdt_aware(void) {
+    const struct app_meta *m = (const struct app_meta *)META_FLASH_ADDR;
+    if (m->app_len < (APP_HDR_ADDR - APP_FLASH_BASE) + sizeof(app_hdr_t)) return 0;
+    const volatile app_hdr_t *h = (const volatile app_hdr_t *)APP_HDR_ADDR;
+    return h->magic == APP_HDR_MAGIC && h->target == HDR_TARGET &&
+           h->layout == BL_LAYOUT && (h->flags & APP_FLAG_WDT) != 0;
+}
+
+static uint32_t app_attempts(void) {
+    uint32_t c = APP_ATTEMPT_CELL;
+    return ((c & APP_ATTEMPT_MASK) == APP_ATTEMPT_TAG) ? (c & 0xFFu) : 0u;
+}
+
 static void jump_to_app(void) {
+    if (app_wdt_aware()) {
+        /* Count this attempt (the app clears the cell once healthy), then arm
+         * the watchdog so a hang or a fault loop becomes an IWDG reset that
+         * main() can count. Bounded wait for the update flags, so a dead LSI
+         * can never keep us from booting the app. */
+        APP_ATTEMPT_CELL = APP_ATTEMPT_TAG | (app_attempts() + 1u);
+        IWDG->CTLR = 0x5555; IWDG->PSCR = IWDG_PSCR_DIV64;
+        IWDG->CTLR = 0x5555; IWDG->RLDR = IWDG_RELOAD;
+        IWDG->CTLR = 0xCCCC;                     /* start (LSI starts itself) */
+        for (uint32_t i = 0; i < 20000u && (IWDG->STATR & (IWDG_PVU | IWDG_RVU)); i++) { }
+        IWDG->CTLR = 0xAAAA;                     /* full period for the app */
+    } else {
+        APP_ATTEMPT_CELL = 0;                    /* old app: nothing counted */
+    }
     EXTEN->EXTEN_CTR &= ~EXTEN_USBD_PU_EN;   /* drop USB pull-up so host sees the bootloader detach */
     Delay_Ms(30);
     __asm volatile(
@@ -583,10 +658,11 @@ int USBFS_SendEndpointNEW(int endp, uint8_t *data, int len, int copy) {
  * ============================================================ */
 int main(void) {
     /* Capture the reset cause FIRST, before anything (RMVF clear, RCC changes,
-     * even the boot-decision reads themselves) can disturb RCC->RSTSCKR. Do
-     * NOT clear RMVF here - leave the register exactly as the reset left it,
-     * in case something else ever wants to read it too; DIAG_CELL is our own
-     * durable copy. See the DIAG_CELL comment above for the bit layout. */
+     * even the boot-decision reads themselves) can disturb RCC->RSTSCKR.
+     * DIAG_CELL is our own durable copy (bit layout: DIAG_CELL comment above).
+     * Up to 2.0.0 RMVF was never cleared; since 2.1.0 it is, right below, so
+     * the three-strikes count sees each boot's own cause (the LED apps do not
+     * read RSTSCKR). */
     uint32_t rstsckr_raw = RCC->RSTSCKR;
 
     /* POWER-SETTLE DELAY (~50 ms) before the boot-time CRC scan. NOTE on the
@@ -603,13 +679,27 @@ int main(void) {
      * peripheral/clock/SysTick, valid however the chip reset. ~100k iters. */
     for (volatile uint32_t s = 0; s < 100000u; s++) { __asm volatile("" ::: "memory"); }
 
+    /* 2.1.0: clear the reset flags so the NEXT boot sees only its own cause
+     * (they accumulate until RMVF; 0xB2 still reports this boot's raw value).
+     * Only a watchdog reset continues an attempt series: power-on, NRST, a
+     * software reset or SWD start a fresh one, so quick re-plugs never park a
+     * good app (the lesson of the I2C three strikes, DEV-31). */
+    RCC->RSTSCKR = rstsckr_raw | RCC_RMVF;
+    if (!(rstsckr_raw & RCC_IWDGRSTF)) APP_ATTEMPT_CELL = 0;
+
     /* Boot decision at the reset-default HSI clock (no USB needed yet). */
     int enter_flash = 0;
+    int parked = 0;
     uint32_t branch = 0;
     if (HANDOFF_CELL == ENTER_BL_MAGIC) {
         HANDOFF_CELL = 0; enter_flash = 1; branch = DIAG_BRANCH_MAGIC;
     } else if (!app_is_valid()) {
         enter_flash = 1; branch = DIAG_BRANCH_INVALID;
+    } else if (app_wdt_aware() && app_attempts() >= APP_MAX_ATTEMPTS) {
+        /* A valid, watchdog-aware app has been watchdog-reset three times in a
+         * row without ever getting healthy: stop booting it and wait here, so
+         * the brain's rescue pass (PID 0x4E42) pushes a good image. */
+        enter_flash = 1; parked = 1; branch = DIAG_BRANCH_PARKED;
     }
 
     if (enter_flash) {
@@ -629,9 +719,19 @@ int main(void) {
     USBDSetup();
     led_init();
     bl_state = BL_IDLE;
+    if (parked) {
+        /* Visible on the first READ_STATUS; ERASE clears it, so the normal
+         * ERASE -> WRITE -> VERIFY -> BOOT proceeds unhindered. */
+        bl_state = BL_ERROR; bl_error = ERR_APP_UNHEALTHY;
+    }
 
     uint32_t tick = 0;
     while (1) {
+        /* 2.1.0: belt and braces. A reset stops the IWDG on this family, so in
+         * flash mode it should never run; if a chip ever kept it across the
+         * software reset of a 0xB0, flash mode must still not be reset under
+         * the host. A kick while the IWDG is off does nothing. */
+        IWDG->CTLR = 0xAAAA;
         poll_input();
         /* status LED: solid on error, slow pulse otherwise (cosmetic; no LED on board yet) */
         tick++;

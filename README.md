@@ -25,12 +25,12 @@ So we own the bootloader. Entry uses the **magic-in-RAM + warm reset** pattern
 
 ## Layout 4: frozen stage-0 + updatable stage-1 (2.0.0, DEV-237)
 
-> **Status:** release candidate on branch `dev-237-v203-stage0-stage1`, bench-tested on a
-> LEDs 16x (SWD + USB, power cuts, wrong-file refusals, retention). It becomes the release
-> when the branch is merged to `main`. Release files: `firmware/bin/noknok_usb_stage0.bin`
-> (712 B), `firmware/bin/noknok_usb_stage1.bin` (2.0.0, 5568 B, crc32 `e5fbbc0a`) and the
-> stage-1 index `firmware/index_v203.json`. `firmware/bin/noknok_usb_bootloader.bin` stays the
-> single-stage 1.1.0 for modules that have not had their one-time full-image flash yet.
+> **Status:** released (2.0.0 merged 2 Dec 2026, DEV-237; stage-1 2.1.0 adds three strikes,
+> DEV-102, see below). Release files: `firmware/bin/noknok_usb_stage0.bin` (712 B),
+> `firmware/bin/noknok_usb_stage1.bin` (the current stage-1; version, size and crc32 in
+> `firmware/index_v203.json`, the stage-1 index the brain reads). `firmware/bin/noknok_usb_bootloader.bin`
+> stays the single-stage 1.1.0 for modules that have not had their one-time full-image flash yet.
+> Why this layout: ADR-017 (Confluence SD 146866177).
 
 Since 2.0.0 the bootloader is split like the I2C one, so a bootloader bug can be fixed
 over USB instead of re-flashing every module with the jumper:
@@ -62,6 +62,30 @@ bad descriptor / image CRC / geometry refused) and `tools/bench/dev237_bench.py`
 no-app refusals, app retention over power cuts; `uhubctl` needs root, the sudo password comes
 from the environment variable `BENCH_SUDO_PW`). A power cut from `uhubctl` takes ~2 s to land,
 so a cut *inside* the stage-0 copy is covered by the SWD test, not the USB one.
+
+## Three strikes for watchdog-aware apps (stage-1 2.1.0, DEV-102, ADR-017)
+
+An app that passes VERIFY but crashes or hangs early never answers `0xB0`. From stage-1 2.1.0
+such an app no longer needs SWD: it is booted at most three times, then the module waits in the
+bootloader (PID `0x4E42`) and the brain's USB rescue reflashes it.
+
+- **Opt-in by app header.** 20 bytes at app base + `0x200` (`0x08002200`), placed by the app's
+  `app.ld`: `{magic "NKA1" 0x31414B4E, target "V203" 0x33303256, layout 4, version, flags}`.
+  Flags bit 0 = **watchdog-aware**. Only then does stage-1 arm the IWDG: on the V203 it cannot
+  be stopped once started, so an app without the header (every app before Dec 2026) boots
+  exactly as on 2.0.0, with no watchdog and nothing counted.
+- **Watchdog-aware app:** stage-1 counts the jump in the no-init cell `0x200027FC` (tag `0xA5`
+  + count) and arms the IWDG (LSI / 64, reload 2500 = ~4 s nominal, 2.7-5.3 s over the LSI
+  range) before jumping. The app kicks it (`IWDG->CTLR = 0xAAAA`) on every main-loop pass and
+  writes `0` to `0x200027FC` after 5 s of normal running. BOOT after a flash uses the same jump.
+- **Only watchdog resets count.** Stage-1 now clears the reset flags (`RMVF`) on every boot,
+  so each boot sees only its own cause; any other cause (power-on, re-plug, NRST, software
+  reset, SWD) starts a fresh count. `0xB2` still reports the raw value of the boot it recorded.
+- **Parked** after three watchdog resets without the app getting healthy: flash mode, first
+  `READ_STATUS` = `[3, 7]` (error 7 = app unhealthy; ERASE clears it), `0xB2` branch `3`.
+  A good VERIFY resets the count.
+- No-init RAM (top 16 B): `F0` handoff, `F4` `0xB2` diagnostic, `F8` stage-0 install attempts,
+  `FC` app attempts.
 
 ## Flash map up to 1.1.0 (single stage; 32 KB, flash at `0x08000000`, also aliased at `0x00000000`)
 
@@ -101,7 +125,8 @@ unique chip-UID serial as the app — so the host can match a module across both
 | `0xB2` GET_DIAGNOSTIC | `B2` | reply `[branch, rstsckr(4, LE)]` — see [Diagnosing a bootloader entry](#diagnosing-a-bootloader-entry) below |
 
 `state`: 0 IDLE, 1 BUSY, 2 READY, 3 ERROR. `err`: 0 ok, 4 length invalid, 5 CRC mismatch,
-6 region / flash error or BOOT with no valid app, 8 not a V203 layout-4 stage-1 image.
+6 region / flash error or BOOT with no valid app, 7 parked after three watchdog strikes (2.1.0),
+8 not a V203 layout-4 stage-1 image.
 
 ## Brick safety
 
@@ -170,11 +195,18 @@ Every USB-module app must (like the I2C relink rule):
 2. Reserve the top 16 B of RAM for the handoff cell (`app.ld`).
 3. Implement `0xB0 ENTER_BOOTLOADER` = write `0x6E6B4F54` to `0x200027F0` then
    `NVIC_SystemReset()`.
+4. (From Dec 2026, ADR-017) be **watchdog-aware**: carry the 20-byte app header at app base
+   `+0x200` with flags bit 0 set (`app.ld` section `.app_hdr`, ASSERTs keep it there), kick the
+   IWDG on every main-loop pass (first kick within ~2.5 s of the jump), and clear
+   `0x200027FC` once healthy (the LED apps: after 5 s). An app that sets the flag and never
+   kicks is parked after about 15 s: that is the rule, enforced.
 
-See `module-usb-led` for the reference (`app.ld` + the `0xB0` handler).
+See `module-usb-led` for the reference (`app.ld` + the `0xB0` handler + `app_hdr` / `iwdg_kick`).
 
 ## Recovery
 
+- Watchdog-aware app crashes or hangs (stage-1 2.1.0+): parked after three watchdog resets,
+  the brain's USB rescue reflashes the cached app (no cable).
 - App won't boot / corrupt: power-cycle — the bootloader CRC-checks the app and
   drops to flashing mode if it's invalid; re-run `usb_flash.ps1`.
 - Bootloader itself damaged: BOOT0 jumper + WCHISPTool → re-flash
@@ -190,11 +222,14 @@ app — especially after being power-cycled or moved to a different host/rig —
 powershell -ExecutionPolicy Bypass -File tools/usb_get_diagnostic.ps1
 ```
 
-`main()`'s boot decision has two independent paths into flashing mode, which
+`main()`'s boot decision has two independent paths into flashing mode (2.1.0: three, see
+branch P below), which
 look identical from the outside (the module "just is in the bootloader"):
 
 - **Branch A** — the app itself wrote the `0xB0` handoff magic and reset
   (a legitimate, expected OTA entry).
+- **Branch P** (2.1.0, `0xB2` branch `3`) — a watchdog-aware app was reset by its watchdog
+  three times without getting healthy: parked (three strikes, above).
 - **Branch B** — `app_is_valid()` found bad/missing metadata or a CRC mismatch
   on the boot-time scan (the brick-safe fallback — could mean a genuinely bad
   app image, **or** a marginal-power CRC-read glitch on a specific rig even
